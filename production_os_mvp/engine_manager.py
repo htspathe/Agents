@@ -444,7 +444,9 @@ def _freellmapi_info(model: str = "", settings: dict | None = None) -> dict:
         with urllib.request.urlopen(request, timeout=3.5) as response:
             raw = response.read(1_000_001)
         service_running = True
-        authenticated = True
+        authenticated = bool(api_key)
+        if not api_key:
+            note = "FREELLMAPI_API_KEY manquante : ajoute la clé unifiée dans .env.local ou dans l’environnement du serveur."
         if len(raw) > 1_000_000:
             raise ValueError("Réponse /v1/models trop volumineuse.")
         payload = json.loads(raw.decode("utf-8"))

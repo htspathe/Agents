@@ -61,6 +61,16 @@ class FreeLLMAPIEngineTests(unittest.TestCase):
         self.assertEqual(status["models"], ["qwen3-free", "gpt-metered"])
         self.assertNotIn("test-key-not-real", json.dumps(status))
 
+    def test_missing_api_key_keeps_provider_not_ready(self):
+        payload = {"data": [{"id": "qwen3-free"}]}
+        with mock.patch.dict(os.environ, {"FREELLMAPI_API_KEY": ""}, clear=False), \
+             mock.patch.object(engine_manager.urllib.request, "urlopen", return_value=FakeResponse(payload)):
+            status = engine_manager._freellmapi_info("qwen3-free", {
+                "freellmapi_model": "qwen3-free", "allow_paid_calls": False,
+            })
+        self.assertFalse(status["ready"])
+        self.assertIn("FREELLMAPI_API_KEY manquante", status["note"])
+
     def test_paid_or_unlisted_model_is_blocked_in_zero_budget_mode(self):
         payload = {"data": [{"id": "gpt-metered"}]}
         with mock.patch.object(engine_manager.urllib.request, "urlopen", return_value=FakeResponse(payload)):
