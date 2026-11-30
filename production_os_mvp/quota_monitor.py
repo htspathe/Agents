@@ -250,6 +250,8 @@ def invalidate_cache() -> None:
 
 
 def get_quota(provider: str, refresh: bool = False) -> dict:
+    if provider.startswith("custom_"):
+        return _unknown(provider, "Quota distant non exposé par le fournisseur ; bascule uniquement sur erreur HTTP.")
     if provider == "freellmapi":
         return _unknown("freellmapi", "Quota distant non exposé par FreeLLMAPI ; bascule sur erreurs HTTP uniquement.")
     if provider == "ollama":

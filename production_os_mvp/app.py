@@ -446,6 +446,45 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, TypeError) as exc:
                 self.respond(400, {"error": str(exc)[:300]})
             return
+        if path == "/api/engines/custom":
+            if length > 10000:
+                return self.respond(413, {"error": "Configuration du moteur trop volumineuse"})
+            try:
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    raise ValueError("Objet JSON attendu")
+                saved = engine_manager.add_custom_engine(data)
+                engines = engine_manager.get_engine_status(refresh=True)
+                settings = engine_manager.get_settings()
+                self.respond(201, {
+                    "custom_engine": saved,
+                    "engines": engines,
+                    "settings": settings,
+                    "routing_profiles": smart_router.route_snapshot(settings),
+                    "quotas": {key: quota_monitor.get_quota(key) for key in engine_manager.PROVIDERS},
+                })
+            except (ValueError, TypeError, OSError) as exc:
+                self.respond(400, {"error": str(exc)[:350]})
+            return
+        if path == "/api/engines/custom/delete":
+            if length > 2000:
+                return self.respond(413, {"error": "Requête trop volumineuse"})
+            try:
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    raise ValueError("Objet JSON attendu")
+                engine_manager.delete_custom_engine(data.get("id", ""))
+                engines = engine_manager.get_engine_status(refresh=True)
+                settings = engine_manager.get_settings()
+                self.respond(200, {
+                    "engines": engines,
+                    "settings": settings,
+                    "routing_profiles": smart_router.route_snapshot(settings),
+                    "quotas": {key: quota_monitor.get_quota(key) for key in engine_manager.PROVIDERS},
+                })
+            except (ValueError, TypeError, OSError) as exc:
+                self.respond(400, {"error": str(exc)[:350]})
+            return
         if path == "/api/engines/settings":
             if length > 8000:
                 return self.respond(413, {"error": "Configuration des moteurs trop volumineuse"})

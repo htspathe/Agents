@@ -10,11 +10,29 @@ import json
 import os
 import threading
 import time
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 METRICS_FILE = ROOT / ".production_os_engine_metrics.json"
-PROVIDERS = ("codex", "antigravity", "opencode", "freellmapi", "ollama")
+BASE_PROVIDERS = ("codex", "antigravity", "opencode", "freellmapi", "ollama")
+PROVIDERS = BASE_PROVIDERS
+
+
+def set_custom_providers(values: object) -> None:
+    """Register validated user-defined OpenAI-compatible provider IDs."""
+    global PROVIDERS
+    custom = []
+    if isinstance(values, (list, tuple, set)):
+        for value in values:
+            if (
+                isinstance(value, str)
+                and re.fullmatch(r"custom_[a-z0-9_]{1,40}", value)
+                and value not in BASE_PROVIDERS
+                and value not in custom
+            ):
+                custom.append(value)
+    PROVIDERS = BASE_PROVIDERS + tuple(sorted(custom))
 ZONES = ("clogz", "kdp", "youtube", "clipping")
 AGENTS = (
     "orchestrator", "research", "content", "creative", "video",

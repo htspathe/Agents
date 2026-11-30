@@ -33,3 +33,6 @@ tools/piper/
 # Local voice studio profile; API key is never written here
 .production_os_voice_studio.json
 tools/qwen-tts/
+
+# User-added engine metadata contains no secrets; credentials live only in .env.local
+.production_os_custom_engines.json
