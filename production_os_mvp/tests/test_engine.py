@@ -907,11 +907,13 @@ class ProductionTests(unittest.TestCase):
         videos = [x for x in data["streams"] if x.get("codec_type") == "video"]
         self.assertEqual((videos[0]["width"], videos[0]["height"]), (540, 960))
 
-    def test_traversal_is_blocked(self):
-        task = self.launch("clipping", "Essai path traversal", source_file="../secrets.mp4",
-                           rights_confirmed=True, start=0, end=1)
-        self.assertEqual(task["status"], "failed")
-
+    def test_traversal_is_blocked_before_job_creation(self):
+        with self.assertRaisesRegex(ValueError, "source vidéo valide"):
+            engine.new_job({
+                "workflow": "clipping", "brief": "Essai path traversal",
+                "source_file": "../secrets.mp4", "rights_confirmed": True,
+                "start": 0, "end": 1,
+            })
 
 if __name__ == "__main__":
     unittest.main()
