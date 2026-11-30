@@ -487,3 +487,17 @@ Configuration dans `.env.local` (copier les noms depuis `.env.example`) :
 En mode budget zéro, un modèle absent de l'allowlist explicite est bloqué, même si son nom contient « free ». L'option globale d'autorisation des appels payants peut lever ce blocage après action explicite. La découverte des modèles ne prouve pas leur prix. L'API locale ne fournit pas de pourcentage de quota fiable : le routeur ne fabrique aucune mesure et ne bascule que sur erreur ou indisponibilité.
 
 Le fournisseur est disponible dans le moteur principal, les quatre positions de secours et les priorités par zone/tâche. Le statut « prêt » exige un handshake HTTP réussi, un modèle présent dans `/v1/models` et une autorisation conforme à la politique de coût.
+
+
+## Ajouter des moteurs IA personnalisés
+
+Depuis le panneau **Moteurs IA** du dashboard, la section **Ajouter un moteur IA** accepte les API compatibles OpenAI (base URL se terminant par `/v1`, identifiant exact du modèle et clé API). La connexion est vérifiée automatiquement via `GET /v1/models`, puis les générations utilisent `POST /v1/chat/completions`.
+
+- La clé est enregistrée automatiquement dans `.env.local` sous une variable dédiée `PRODUCTION_OS_ENGINE_CUSTOM_<ID>_API_KEY`. Le fichier `.env.local` est ignoré par Git.
+- Le fichier `.production_os_custom_engines.json` contient uniquement le nom, l'URL, le modèle et la liste d'IDs gratuits confirmés ; il est également ignoré par Git.
+- Les clés ne sont jamais renvoyées dans les endpoints de statut ou stockées dans les réglages JSON.
+- Les moteurs personnalisés apparaissent dans la sélection principale, les secours et les priorités de routage par zone/tâche.
+- En mode budget zéro, un modèle personnalisé doit figurer dans la liste des modèles gratuits confirmés. Sinon il reste bloqué jusqu'à autorisation explicite des appels payants.
+- La suppression d'un moteur retire également sa variable de clé de `.env.local`.
+
+Les moteurs personnalisés utilisent le protocole texte OpenAI-compatible. Les APIs vidéo, audio ou propriétaires nécessitent un adaptateur dédié et ne sont pas prises en charge par ce formulaire.

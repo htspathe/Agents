@@ -75,6 +75,8 @@ class CustomEngineTests(unittest.TestCase):
             "fallbacks": ["codex", "freellmapi"],
             "zone_priorities": {"clipping": ["codex", saved["id"], "freellmapi"]},
             "task_priorities": {},
+            "selection_mode": "auto",
+            "performance_learning": False,
         })
         self.assertEqual(settings["primary"], saved["id"])
         self.assertIn(saved["id"], settings["zone_priorities"]["clipping"])
