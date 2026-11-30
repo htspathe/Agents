@@ -22,6 +22,7 @@ import resource_manager
 import piper_tts
 import viral_storyboard
 import voice_studio
+import clipping_factory
 from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parent
@@ -45,10 +46,10 @@ WORKFLOW_STEPS = {
     "clogz": ["research", "content", "shopify", "support", "creative", "video", "publishing", "quality", "analytics"],
     "kdp": ["research", "content", "kdp", "creative", "publishing", "quality", "analytics"],
     "youtube": ["research", "content", "creative", "video", "publishing", "quality", "analytics"],
-    "clipping": ["clipping", "creative", "publishing", "quality", "analytics"],
+    "clipping": ["clipping", "publishing", "quality", "analytics"],
 }
 
-LABELS = {"clogz": "CLOGZ · Campagne", "kdp": "KDP · Livre", "youtube": "YouTube · Vidéo", "clipping": "Clipping · Short"}
+LABELS = {"clogz": "CLOGZ · Campagne", "kdp": "KDP · Livre", "youtube": "YouTube · Vidéo", "clipping": "Clipping Factory · Shorts"}
 
 
 def write_text(folder: Path, name: str, content: str):
@@ -66,7 +67,13 @@ def safe_text(value, maxlen=180):
 
 
 def llm(prompt: str, fallback: str, ctx: dict) -> str:
-    """Generate text through the configured provider chain; keep deterministic fallback honest."""
+    """Generate text through the configured provider chain with selected local skill guidance."""
+    guidance = str(ctx.get("active_skill_instructions") or "").strip()
+    if guidance:
+        prompt = prompt[:9000] + "\n\n" + guidance[:10000]
+        names = [str(item.get("name")) for item in ctx.get("active_skills", []) if isinstance(item, dict) and item.get("name")]
+        if names:
+            ctx.setdefault("notes", []).append("Compétences locales appliquées comme références : " + ", ".join(names[:6]))
     return engine_manager.generate_text(prompt, fallback, ctx)
 
 
@@ -227,7 +234,8 @@ def video(ctx, folder):
             "channel": channel, "topic": ctx["brief"],
             "revision_of": ctx.get("revision_of") or None,
             "correction_request": ctx.get("correction_request") or None,
-            "publication": "DISABLED"
+            "publication": "DISABLED",
+            "selected_skills": [str(item.get("name")) for item in ctx.get("active_skills", []) if isinstance(item, dict) and item.get("name")],
         }
         write_json(folder, "stickman_job.json", config)
 
@@ -393,6 +401,9 @@ Utilise le Skill installé directing-stickman-videos et respecte son SKILL.md ai
    Ne publie rien sur YouTube.
 8. Si Production OS affiche "Corrections demandées" ou "Rejetée", arrête cette ancienne mission. Pour une correction, reprends uniquement la nouvelle mission créée par Production OS.
 
+## Skills additionnels sélectionnés automatiquement
+{ctx.get("active_skill_instructions") or "Aucun skill additionnel sélectionné pour cette mission."}
+
 ## Fichiers de départ
 - Script/contenu : content.md
 - Recherche et points à vérifier : research.md
@@ -510,51 +521,7 @@ Utilise le Skill installé directing-stickman-videos et respecte son SKILL.md ai
 
 
 def clipping(ctx, folder):
-    if not ctx.get("rights_confirmed"):
-        raise ValueError("Droits d'utilisation non confirmés : export interdit.")
-    filename = Path(ctx.get("source_file", "")).name
-    if not filename or filename != ctx.get("source_file"):
-        raise ValueError("Fichier source invalide")
-    src = (ROOT / "inbox" / filename).resolve()
-    inbox = (ROOT / "inbox").resolve()
-    if inbox not in src.parents or not src.is_file():
-        raise ValueError("Fichier introuvable dans inbox")
-    if src.suffix.lower() not in {".mp4", ".mov", ".mkv", ".webm"}:
-        raise ValueError("Format vidéo non autorisé")
-    if not ffmpeg_ready():
-        raise RuntimeError("FFmpeg + FFprobe requis pour un export Clipping")
-    meta = probe(src)
-    streams = [s for s in meta.get("streams", []) if s.get("codec_type") == "video"]
-    if not streams:
-        raise ValueError("Source sans piste vidéo")
-    duration = float(meta["format"].get("duration", "0"))
-    start, end = float(ctx.get("start", 0)), float(ctx.get("end", 10))
-    if not (0 <= start < end <= duration + 0.02 and (end - start) <= 120):
-        raise ValueError(f"Plage invalide : source de {duration:.2f} s, maximum 120 s par clip")
-    output = folder / "short_vertical.mp4"
-    encoded = resource_manager.run_video_encode(
-        [
-            "-ss", f"{start:.3f}", "-i", str(src),
-            "-t", f"{end-start:.3f}",
-            "-vf", "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,setsar=1",
-        ],
-        output,
-        profile="clip",
-        audio_args=["-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart"],
-        timeout=240,
-    )
-    result = probe(output)
-    vs = [s for s in result["streams"] if s.get("codec_type") == "video"]
-    if not vs or int(vs[0].get("width", 0)) != 540 or int(vs[0].get("height", 0)) != 960:
-        raise RuntimeError("Le format vertical n'a pas passé le contrôle")
-    write_json(folder, "clip_details.json", {"input": filename, "start": start, "end": end,
-                                             "output": "short_vertical.mp4", "resolution": "540x960",
-                                             "rights_confirmed_by_user": True,
-                                             "encoder": encoded["encoder"],
-                                             "encoder_fallback_used": encoded["fallback_used"],
-                                             "publication": "MANUAL_APPROVAL_REQUIRED"})
-    ctx["notes"].append(f"Export vertical généré avec {encoded['encoder']}, diffusion non autorisée automatiquement.")
-    return "short_vertical.mp4"
+    return clipping_factory.process_job(ctx, folder)
 
 
 def shopify(ctx, folder):
@@ -627,10 +594,27 @@ def quality(ctx, folder):
     issues = []
     if "publishing_manifest.json" not in files:
         issues.append("Manifeste de publication absent")
-    if "visual.svg" not in files:
+    if ctx["workflow"] == "clipping":
+        manifest_path = folder / "clipping_manifest.json"
+        if not manifest_path.is_file():
+            issues.append("Manifeste Clipping absent")
+        else:
+            try:
+                clipping_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                clips = clipping_manifest.get("clips", [])
+                if not clips:
+                    issues.append("Aucun clip exporté")
+                for clip in clips:
+                    if clip.get("file") not in files:
+                        issues.append("Fichier vidéo absent : " + str(clip.get("file", "inconnu")))
+                    subtitle = clip.get("subtitles_file")
+                    if subtitle and subtitle not in files:
+                        issues.append("Fichier de sous-titres absent : " + str(subtitle))
+            except (OSError, ValueError, TypeError):
+                issues.append("Manifeste Clipping illisible")
+        issues.append("Revue humaine du cadrage, du son, des sous-titres et des droits requise")
+    elif "visual.svg" not in files:
         issues.append("Maquette visuelle absente")
-    if ctx["workflow"] == "clipping" and "short_vertical.mp4" not in files:
-        issues.append("Export vertical absent")
     if ctx["workflow"] == "kdp":
         issues.append("Manuscrit complet, droits et couverture imprimable non vérifiés")
     if ctx["workflow"] == "youtube":
@@ -645,9 +629,13 @@ def quality(ctx, folder):
             issues.append("Passerelle Stickman absente")
     if ctx["workflow"] == "clogz":
         issues.append("Prix, stocks et conditions commerciales réelles non vérifiés")
-    report = {"passed_technical_checks": not any("absent" in x or "absente" in x for x in issues),
-              "publication_ready": False, "pending_human_checks": issues,
-              "files": sorted(files), "external_actions": "NONE"}
+    report = {
+        "passed_technical_checks": not any("absent" in x or "absente" in x for x in issues),
+        "publication_ready": False,
+        "pending_human_checks": issues,
+        "files": sorted(files),
+        "external_actions": "NONE",
+    }
     write_json(folder, "qa_report.json", report)
     return "qa_report.json"
 

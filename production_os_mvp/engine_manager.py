@@ -13,18 +13,22 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import smart_router
 
 ROOT = Path(__file__).resolve().parent
 SETTINGS_FILE = ".production_os_engines.json"
-PROVIDERS = ("codex", "antigravity", "opencode", "ollama")
+CUSTOM_ENGINES_FILE = ".production_os_custom_engines.json"
+BASE_PROVIDERS = ("codex", "antigravity", "opencode", "freellmapi", "ollama")
+PROVIDERS = BASE_PROVIDERS
 DEFAULT_SETTINGS = {
     "primary": "codex",
-    "fallbacks": ["antigravity", "opencode", "ollama"],
+    "fallbacks": ["antigravity", "opencode", "freellmapi", "ollama"],
     "selection_mode": "auto",
     "performance_learning": True,
     "zone_priorities": {},
@@ -33,6 +37,7 @@ DEFAULT_SETTINGS = {
     "opencode_model": "opencode/mimo-v2.6-flash-free",
     "auto_fallback": True,
     "ollama_model": "qwen2.5:3b",
+    "freellmapi_model": "",
     "allow_gemini_api_key": False,
     "switch_at_remaining_percent": 5,
 }
@@ -40,6 +45,285 @@ _STATUS_LOCK = threading.Lock()
 _STATUS_CACHE: dict | None = None
 _STATUS_CACHE_AT = 0.0
 STATUS_TTL_SECONDS = 15
+_CUSTOM_ENGINE_LOCK = threading.RLock()
+_ENV_LOCK = threading.RLock()
+
+
+def custom_engines_path() -> Path:
+    return ROOT / CUSTOM_ENGINES_FILE
+
+
+def _custom_provider_id(name: str) -> str:
+    normalized = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "_", normalized).strip("_")[:40].strip("_")
+    if not slug:
+        raise ValueError("Le nom du moteur doit contenir au moins une lettre ou un chiffre.")
+    return "custom_" + slug
+
+
+def _custom_api_key_env(provider_id: str) -> str:
+    return "PRODUCTION_OS_ENGINE_" + provider_id.upper() + "_API_KEY"
+
+
+def _normalize_custom_base_url(value: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > 400:
+        raise ValueError("URL API invalide.")
+    raw = value.strip().rstrip("/")
+    try:
+        parsed = urlsplit(raw)
+        hostname = (parsed.hostname or "").lower()
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("URL API invalide.") from exc
+    if (
+        parsed.scheme not in {"https", "http"}
+        or not hostname
+        or parsed.username or parsed.password
+        or parsed.query or parsed.fragment
+    ):
+        raise ValueError("Utilise une URL HTTPS valide (ou HTTP uniquement pour localhost).")
+    if parsed.scheme == "http" and hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError("HTTP non chiffré est autorisé uniquement pour une API locale.")
+    path = parsed.path.rstrip("/")
+    if not path:
+        path = "/v1"
+    elif not path.endswith("/v1"):
+        path += "/v1"
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
+
+
+def get_custom_engines() -> dict:
+    """Read non-secret metadata for user-added OpenAI-compatible text engines."""
+    path = custom_engines_path()
+    try:
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 128_000:
+            return {}
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        rows = payload.get("engines", {}) if isinstance(payload, dict) else {}
+        if not isinstance(rows, dict):
+            return {}
+    except (OSError, ValueError, TypeError):
+        return {}
+    result = {}
+    for provider_id, row in rows.items():
+        if (
+            not isinstance(provider_id, str)
+            or not re.fullmatch(r"custom_[a-z0-9_]{1,40}", provider_id)
+            or not isinstance(row, dict)
+        ):
+            continue
+        name = str(row.get("name") or "").strip()[:80]
+        model = str(row.get("model") or "").strip()[:180]
+        try:
+            base_url = _normalize_custom_base_url(str(row.get("base_url") or ""))
+        except ValueError:
+            continue
+        free_models = row.get("free_models", [])
+        if not isinstance(free_models, list):
+            free_models = []
+        free_models = list(dict.fromkeys(
+            str(item).strip()[:180] for item in free_models
+            if isinstance(item, str) and item.strip()
+        ))[:50]
+        if not name or not model:
+            continue
+        result[provider_id] = {
+            "id": provider_id,
+            "name": name,
+            "base_url": base_url,
+            "model": model,
+            "free_models": free_models,
+            "api_key_env": _custom_api_key_env(provider_id),
+            "protocol": "openai_compatible",
+            "custom": True,
+        }
+    return result
+
+
+def _sync_custom_providers() -> dict:
+    global PROVIDERS
+    custom = get_custom_engines()
+    ids = tuple(sorted(custom))
+    PROVIDERS = BASE_PROVIDERS + ids
+    smart_router.set_custom_providers(ids)
+    return custom
+
+
+def _atomic_write(path: Path, content: str, secret: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"Refus d'écrire dans un lien symbolique : {path.name}")
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(content, encoding="utf-8", newline="\n")
+    if secret:
+        try:
+            os.chmod(temp, 0o600)
+        except OSError:
+            pass
+    os.replace(temp, path)
+    if secret:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _write_local_env_secret(key_name: str, secret_value: str | None) -> None:
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,120}", key_name):
+        raise ValueError("Nom de variable d'environnement invalide.")
+    path = ROOT / ".env.local"
+    with _ENV_LOCK:
+        if path.is_symlink():
+            raise ValueError("Le fichier .env.local ne doit pas être un lien symbolique.")
+        if path.exists() and path.stat().st_size > 256_000:
+            raise ValueError(".env.local dépasse la taille maximale autorisée.")
+        current = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+        lines = current.splitlines()
+        prefix = key_name + "="
+        kept = []
+        for line in lines:
+            candidate = line.strip()
+            if candidate.lower().startswith("export "):
+                candidate = candidate[7:].strip()
+            if candidate.split("=", 1)[0].strip() == key_name and "=" in candidate:
+                continue
+            kept.append(line)
+        if secret_value is not None:
+            if (
+                not isinstance(secret_value, str)
+                or not secret_value
+                or len(secret_value) > 4096
+                or any(ch in secret_value for ch in "\r\n\x00")
+            ):
+                raise ValueError("Clé API invalide (1 à 4096 caractères, sans saut de ligne).")
+            kept.append(prefix + secret_value)
+        updated = "\n".join(kept).rstrip() + ("\n" if kept else "")
+        _atomic_write(path, updated, secret=True)
+        if secret_value is None:
+            os.environ.pop(key_name, None)
+        else:
+            os.environ[key_name] = secret_value
+
+
+def add_custom_engine(data: dict) -> dict:
+    """Persist a custom engine's secret in .env.local and metadata without the key."""
+    if not isinstance(data, dict):
+        raise ValueError("Configuration du moteur invalide.")
+    name = data.get("name")
+    model = data.get("model")
+    if not isinstance(name, str) or not 2 <= len(name.strip()) <= 80:
+        raise ValueError("Le nom du moteur doit contenir entre 2 et 80 caractères.")
+    if not isinstance(model, str) or not model.strip() or len(model.strip()) > 180:
+        raise ValueError("Indique l'identifiant exact du modèle.")
+    provider_id = _custom_provider_id(name.strip())
+    base_url = _normalize_custom_base_url(data.get("base_url", ""))
+    free_models = data.get("free_models", [])
+    if isinstance(free_models, str):
+        free_models = [item.strip() for item in free_models.split(",") if item.strip()]
+    if not isinstance(free_models, list) or len(free_models) > 50:
+        raise ValueError("La liste des modèles gratuits est invalide (50 maximum).")
+    free_models = list(dict.fromkeys(
+        item.strip()[:180] for item in free_models
+        if isinstance(item, str) and item.strip()
+    ))
+    api_key = data.get("api_key", "")
+    if not isinstance(api_key, str):
+        raise ValueError("Clé API invalide.")
+    env_name = _custom_api_key_env(provider_id)
+    with _CUSTOM_ENGINE_LOCK:
+        engines = get_custom_engines()
+        previous = engines.get(provider_id)
+        if not api_key.strip():
+            if not previous or not os.environ.get(env_name, "").strip():
+                raise ValueError("La clé API est obligatoire pour ajouter un moteur.")
+            api_key = os.environ[env_name]
+        _write_local_env_secret(env_name, api_key.strip())
+        engines[provider_id] = {
+            "id": provider_id,
+            "name": name.strip(),
+            "base_url": base_url,
+            "model": model.strip(),
+            "free_models": free_models,
+            "api_key_env": env_name,
+            "protocol": "openai_compatible",
+            "custom": True,
+        }
+        _atomic_write(
+            custom_engines_path(),
+            json.dumps({"engines": engines}, ensure_ascii=False, indent=2) + "\n",
+        )
+    _sync_custom_providers()
+    invalidate_status_cache()
+    return dict(engines[provider_id])
+
+
+def delete_custom_engine(provider_id: str) -> None:
+    if not isinstance(provider_id, str) or not re.fullmatch(r"custom_[a-z0-9_]{1,40}", provider_id):
+        raise ValueError("Identifiant de moteur personnalisé invalide.")
+    with _CUSTOM_ENGINE_LOCK:
+        engines = get_custom_engines()
+        if provider_id not in engines:
+            raise ValueError("Ce moteur personnalisé n'existe pas.")
+        removed = engines[provider_id]
+
+        # Remove this provider from persisted routing before unregistering it,
+        # while it is still a valid provider ID for settings validation.
+        settings = get_settings()
+        cleaned = dict(settings)
+        if cleaned.get("primary") == provider_id:
+            cleaned["primary"] = "codex"
+        cleaned["fallbacks"] = [item for item in cleaned.get("fallbacks", []) if item != provider_id]
+        cleaned["zone_priorities"] = {
+            key: [item for item in values if item != provider_id]
+            for key, values in cleaned.get("zone_priorities", {}).items()
+            if any(item != provider_id for item in values)
+        }
+        cleaned["task_priorities"] = {
+            key: [item for item in values if item != provider_id]
+            for key, values in cleaned.get("task_priorities", {}).items()
+            if any(item != provider_id for item in values)
+        }
+        save_settings(cleaned)
+
+        _write_local_env_secret(removed["api_key_env"], None)
+        engines.pop(provider_id)
+        _atomic_write(
+            custom_engines_path(),
+            json.dumps({"engines": engines}, ensure_ascii=False, indent=2) + "\n",
+        )
+    _sync_custom_providers()
+    invalidate_status_cache()
+
+
+def _load_freellmapi_env() -> None:
+    """Load only named FreeLLMAPI settings; process env always wins."""
+    allowed = {
+        "FREELLMAPI_URL", "FREELLMAPI_API_KEY",
+        "FREELLMAPI_MODEL", "FREELLMAPI_FREE_TEXT_MODELS",
+    }
+    for path in (ROOT / ".env.local", ROOT / ".env"):
+        try:
+            if not path.is_file() or path.is_symlink() or path.stat().st_size > 64_000:
+                continue
+            for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.lower().startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+                if (key in allowed or re.fullmatch(r"PRODUCTION_OS_ENGINE_CUSTOM_[A-Z0-9_]+_API_KEY", key)) and value:
+                    os.environ.setdefault(key, value)
+        except OSError:
+            continue
+
+
+_load_freellmapi_env()
+_sync_custom_providers()
 
 
 class ProviderError(RuntimeError):
@@ -54,6 +338,7 @@ def settings_path() -> Path:
 
 
 def get_settings() -> dict:
+    _sync_custom_providers()
     result = dict(DEFAULT_SETTINGS)
     result["fallbacks"] = list(DEFAULT_SETTINGS["fallbacks"])
     result["zone_priorities"] = {}
@@ -63,6 +348,7 @@ def get_settings() -> dict:
         or os.environ.get("STICKMAN_CODEX_MODEL", "").strip()
         or DEFAULT_SETTINGS["ollama_model"]
     )
+    result["freellmapi_model"] = os.environ.get("FREELLMAPI_MODEL", "").strip()
     path = settings_path()
     try:
         stored = json.loads(path.read_text(encoding="utf-8"))
@@ -77,6 +363,8 @@ def get_settings() -> dict:
                 result["auto_fallback"] = stored["auto_fallback"]
             if isinstance(stored.get("ollama_model"), str) and stored["ollama_model"].strip():
                 result["ollama_model"] = stored["ollama_model"].strip()[:120]
+            if isinstance(stored.get("freellmapi_model"), str):
+                result["freellmapi_model"] = stored["freellmapi_model"].strip()[:180]
             if isinstance(stored.get("allow_gemini_api_key"), bool):
                 result["allow_gemini_api_key"] = stored["allow_gemini_api_key"]
             if stored.get("selection_mode") in {"auto", "manual"}:
@@ -115,6 +403,7 @@ def _clean_fallbacks(values, primary: str) -> list[str]:
 
 
 def save_settings(data: dict) -> dict:
+    _sync_custom_providers()
     if not isinstance(data, dict):
         raise ValueError("Configuration des moteurs invalide")
     primary = data.get("primary", "codex")
@@ -127,6 +416,9 @@ def save_settings(data: dict) -> dict:
     model = data.get("ollama_model", DEFAULT_SETTINGS["ollama_model"]) or DEFAULT_SETTINGS["ollama_model"]
     if not isinstance(model, str) or len(model.strip()) > 120:
         raise ValueError("Nom de modèle Ollama invalide")
+    freellmapi_model = data.get("freellmapi_model", os.environ.get("FREELLMAPI_MODEL", ""))
+    if not isinstance(freellmapi_model, str) or len(freellmapi_model.strip()) > 180 or any(ord(ch) < 32 for ch in freellmapi_model):
+        raise ValueError("Nom de modèle FreeLLMAPI invalide")
     allow_gemini_api_key = data.get("allow_gemini_api_key", False)
     if not isinstance(allow_gemini_api_key, bool):
         raise ValueError("L'autorisation Gemini API doit être un booléen")
@@ -157,6 +449,7 @@ def save_settings(data: dict) -> dict:
         "fallbacks": fallbacks,
         "auto_fallback": auto_fallback,
         "ollama_model": model.strip(),
+        "freellmapi_model": freellmapi_model.strip(),
         "allow_gemini_api_key": allow_gemini_api_key,
         "switch_at_remaining_percent": threshold,
     }
@@ -361,8 +654,216 @@ def _ollama_info(model: str) -> dict:
     }
 
 
+def _freellmapi_base_url() -> str:
+    """Return the local FreeLLMAPI origin; remote endpoints are intentionally rejected."""
+    raw = os.environ.get("FREELLMAPI_URL", "http://127.0.0.1:3001").strip().rstrip("/")
+    parsed = urlsplit(raw)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.username or parsed.password
+        or parsed.path.rstrip("/") not in {"", "/v1"}
+        or parsed.query or parsed.fragment
+    ):
+        raise ValueError(
+            "FREELLMAPI_URL doit désigner le service HTTP local (127.0.0.1:3001 par défaut)."
+        )
+    return f"http://{parsed.netloc}"
+
+
+def _freellmapi_free_models() -> list[str]:
+    return list(dict.fromkeys(
+        value.strip()[:180]
+        for value in os.environ.get("FREELLMAPI_FREE_TEXT_MODELS", "").split(",")
+        if value.strip()
+    ))
+
+
+def _freellmapi_info(model: str = "", settings: dict | None = None) -> dict:
+    """Discover OpenAI-compatible text models without exposing the local API key."""
+    settings = settings or get_settings()
+    selected = str(model or settings.get("freellmapi_model") or "").strip()
+    free_models = _freellmapi_free_models()
+    api_key = os.environ.get("FREELLMAPI_API_KEY", "").strip()
+    models: list[str] = []
+    service_running = False
+    authenticated = False
+    note = ""
+
+    try:
+        base = _freellmapi_base_url()
+        headers = {"Accept": "application/json"}
+        if api_key:
+            headers["Authorization"] = "Bearer " + api_key
+        request = urllib.request.Request(base + "/v1/models", headers=headers, method="GET")
+        with urllib.request.urlopen(request, timeout=3.5) as response:
+            raw = response.read(1_000_001)
+        service_running = True
+        authenticated = bool(api_key)
+        if not api_key:
+            note = "FREELLMAPI_API_KEY manquante : ajoute la clé unifiée dans .env.local ou dans l’environnement du serveur."
+        if len(raw) > 1_000_000:
+            raise ValueError("Réponse /v1/models trop volumineuse.")
+        payload = json.loads(raw.decode("utf-8"))
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) and isinstance(payload, dict):
+            rows = payload.get("models", [])
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, str):
+                    model_id = row.strip()
+                elif isinstance(row, dict):
+                    model_id = str(row.get("id") or row.get("name") or "").strip()
+                else:
+                    model_id = ""
+                if model_id and len(model_id) <= 180 and model_id not in models:
+                    models.append(model_id)
+    except urllib.error.HTTPError as exc:
+        service_running = True
+        note = (
+            "FreeLLMAPI répond, mais la clé API est absente ou refusée."
+            if exc.code in {401, 403}
+            else "FreeLLMAPI répond, mais l'endpoint /v1/models est introuvable."
+            if exc.code == 404
+            else f"Erreur HTTP FreeLLMAPI : {exc.code}."
+        )
+    except (OSError, ValueError, TypeError, urllib.error.URLError) as exc:
+        note = (
+            str(exc)[:220] if isinstance(exc, ValueError)
+            else f"FreeLLMAPI injoignable ou réponse invalide ({type(exc).__name__})."
+        )
+
+    if not note and not models:
+        note = "FreeLLMAPI répond, mais aucun modèle n'est exposé par /v1/models."
+
+    if not selected:
+        if settings.get("allow_paid_calls", False):
+            selected = models[0] if models else ""
+        else:
+            selected = next((item for item in models if item in free_models), "")
+
+    model_allowed = bool(selected) and (
+        settings.get("allow_paid_calls", False) or selected in free_models
+    )
+    model_available = bool(selected) and selected in models
+    ready = bool(authenticated and model_available and model_allowed)
+
+    if not note and not ready:
+        if not selected:
+            note = (
+                "Aucun modèle texte gratuit autorisé. Renseigne FREELLMAPI_FREE_TEXT_MODELS "
+                "avec un identifiant exact confirmé gratuit dans ton compte."
+            )
+        elif not model_available:
+            note = f"Le modèle sélectionné ({selected}) n'est pas exposé par /v1/models."
+        else:
+            note = "Modèle bloqué par la politique budget zéro : il n'est pas dans l'allowlist gratuite."
+    if ready:
+        note = (
+            f"API locale prête · modèle {selected}. "
+            "Le quota distant n'est pas exposé par l'API de modèles."
+        )
+
+    return {
+        "installed": service_running,
+        "service_running": service_running,
+        "ready": ready,
+        "agent_ready": ready,
+        "model": selected or None,
+        "models": models,
+        "free_models": [item for item in free_models if item in models],
+        "has_api_key": bool(api_key),
+        "authentication": "accepted" if authenticated else "not_verified",
+        "note": note or "FreeLLMAPI non configuré.",
+        "quota_source": None,
+    }
+
+
+def _custom_engine_info(provider_id: str, config: dict, settings: dict) -> dict:
+    api_key = os.environ.get(config.get("api_key_env", ""), "").strip()
+    models = []
+    service_running = False
+    authenticated = False
+    note = ""
+    if not api_key:
+        note = "Clé API absente du fichier .env.local."
+    else:
+        try:
+            request = urllib.request.Request(
+                config["base_url"] + "/models",
+                headers={"Accept": "application/json", "Authorization": "Bearer " + api_key},
+                method="GET",
+            )
+            with urllib.request.urlopen(request, timeout=4) as response:
+                raw = response.read(1_000_001)
+            service_running = True
+            authenticated = True
+            if len(raw) > 1_000_000:
+                raise ValueError("Réponse /models trop volumineuse.")
+            payload = json.loads(raw.decode("utf-8"))
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(rows, list) and isinstance(payload, dict):
+                rows = payload.get("models", [])
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, str):
+                        model_id = row.strip()
+                    elif isinstance(row, dict):
+                        model_id = str(row.get("id") or row.get("name") or "").strip()
+                    else:
+                        model_id = ""
+                    if model_id and len(model_id) <= 180 and model_id not in models:
+                        models.append(model_id)
+        except urllib.error.HTTPError as exc:
+            service_running = exc.code in {401, 403, 404}
+            note = (
+                "Clé API refusée par le fournisseur."
+                if exc.code in {401, 403}
+                else "Endpoint /models introuvable : vérifie l'URL de base."
+                if exc.code == 404
+                else f"Erreur HTTP fournisseur : {exc.code}."
+            )
+        except (OSError, ValueError, TypeError, urllib.error.URLError) as exc:
+            note = (
+                str(exc)[:200] if isinstance(exc, ValueError)
+                else f"API inaccessible ou réponse invalide ({type(exc).__name__})."
+            )
+
+    selected = config["model"]
+    free_models = config.get("free_models", [])
+    model_available = selected in models
+    model_allowed = bool(settings.get("allow_paid_calls", False) or selected in free_models)
+    ready = bool(authenticated and model_available and model_allowed)
+    if not note and not ready:
+        if not models:
+            note = "Aucun modèle retourné par /models."
+        elif not model_available:
+            note = f"Le modèle {selected} n'est pas exposé par l'API."
+        else:
+            note = "Modèle bloqué en budget zéro : ajoute son ID à la liste des modèles gratuits confirmés ou autorise les appels payants."
+    if ready:
+        note = f"API connectée · {selected} · protocole OpenAI-compatible."
+    return {
+        "id": provider_id,
+        "name": config["name"],
+        "custom": True,
+        "installed": service_running,
+        "service_running": service_running,
+        "ready": ready,
+        "agent_ready": ready,
+        "model": selected,
+        "models": models,
+        "free_models": [item for item in free_models if item in models],
+        "has_api_key": bool(api_key),
+        "authentication": "accepted" if authenticated else "not_verified",
+        "note": note or "Moteur personnalisé non configuré.",
+        "quota_source": None,
+    }
+
+
 def get_engine_status(refresh: bool = False) -> dict:
     global _STATUS_CACHE, _STATUS_CACHE_AT
+    custom_engines = _sync_custom_providers()
     with _STATUS_LOCK:
         if not refresh and _STATUS_CACHE is not None and time.monotonic() - _STATUS_CACHE_AT < STATUS_TTL_SECONDS:
             return json.loads(json.dumps(_STATUS_CACHE))
@@ -424,8 +925,11 @@ def get_engine_status(refresh: bool = False) -> dict:
                 "OpenCode détecté. Authentification validée seulement à la première mission."
             ),
         },
+        "freellmapi": _freellmapi_info(settings.get("freellmapi_model", ""), settings),
         "ollama": _ollama_info(settings.get("ollama_model", "")),
     }
+    for provider_id, config in custom_engines.items():
+        result[provider_id] = _custom_engine_info(provider_id, config, settings)
     with _STATUS_LOCK:
         _STATUS_CACHE = result
         _STATUS_CACHE_AT = time.monotonic()
@@ -433,6 +937,7 @@ def get_engine_status(refresh: bool = False) -> dict:
 
 
 def provider_order(settings: dict | None = None, ctx: dict | None = None) -> list[str]:
+    _sync_custom_providers()
     settings = settings or get_settings()
     ctx = ctx or {}
     return smart_router.provider_order(
@@ -597,7 +1102,113 @@ def _generate_ollama(prompt: str, timeout: int = 180) -> str:
     return answer
 
 
+def _generate_freellmapi(prompt: str, timeout: int = 150) -> str:
+    """Generate text through the local OpenAI-compatible FreeLLMAPI gateway."""
+    settings = get_settings()
+    status = _freellmapi_info(settings.get("freellmapi_model", ""), settings)
+    if not status.get("ready"):
+        raise ProviderError("freellmapi", str(status.get("note") or "FreeLLMAPI non prêt."), True)
+
+    try:
+        base = _freellmapi_base_url()
+    except ValueError as exc:
+        raise ProviderError("freellmapi", str(exc), False) from exc
+
+    api_key = os.environ.get("FREELLMAPI_API_KEY", "").strip()
+    model = str(status.get("model") or "")
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt[:9000]}],
+        "temperature": 0.45,
+        "stream": False,
+    }, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    request = urllib.request.Request(
+        base + "/v1/chat/completions", data=payload, headers=headers, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(2_000_001)
+        if len(raw) > 2_000_000:
+            raise ValueError("Réponse FreeLLMAPI trop volumineuse.")
+        data = json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        retryable = exc.code in {408, 409, 425, 429, 500, 502, 503, 504}
+        raise ProviderError(
+            "freellmapi", f"FreeLLMAPI HTTP {exc.code} sur chat/completions.", retryable
+        ) from exc
+    except (OSError, ValueError, TypeError, urllib.error.URLError) as exc:
+        raise ProviderError(
+            "freellmapi", f"FreeLLMAPI indisponible ({type(exc).__name__}).", True
+        ) from exc
+
+    choices = data.get("choices", []) if isinstance(data, dict) else []
+    message = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
+    content = message.get("content", "") if isinstance(message, dict) else ""
+    if isinstance(content, list):
+        content = "\n".join(
+            str(part.get("text") or "")
+            for part in content if isinstance(part, dict)
+        )
+    answer = str(content or "").strip()
+    if not answer:
+        raise ProviderError("freellmapi", "FreeLLMAPI n'a renvoyé aucun contenu textuel.", True)
+    return answer
+
+
+def _generate_custom_engine(provider_id: str, prompt: str, timeout: int = 150) -> str:
+    config = get_custom_engines().get(provider_id)
+    if not config:
+        raise ProviderError(provider_id, "Moteur personnalisé supprimé ou introuvable.", False)
+    settings = get_settings()
+    status = _custom_engine_info(provider_id, config, settings)
+    if not status.get("ready"):
+        raise ProviderError(provider_id, str(status.get("note") or "Moteur personnalisé non prêt."), True)
+    api_key = os.environ.get(config["api_key_env"], "").strip()
+    payload = json.dumps({
+        "model": config["model"],
+        "messages": [{"role": "user", "content": prompt[:9000]}],
+        "temperature": 0.45,
+        "stream": False,
+    }, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        config["base_url"] + "/chat/completions",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": "Bearer " + api_key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(2_000_001)
+        if len(raw) > 2_000_000:
+            raise ValueError("Réponse du moteur personnalisé trop volumineuse.")
+        data = json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        retryable = exc.code in {408, 409, 425, 429, 500, 502, 503, 504}
+        raise ProviderError(provider_id, f"{config['name']} HTTP {exc.code} sur chat/completions.", retryable) from exc
+    except (OSError, ValueError, TypeError, urllib.error.URLError) as exc:
+        raise ProviderError(provider_id, f"{config['name']} indisponible ({type(exc).__name__}).", True) from exc
+    choices = data.get("choices", []) if isinstance(data, dict) else []
+    message = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
+    content = message.get("content", "") if isinstance(message, dict) else ""
+    if isinstance(content, list):
+        content = "\\n".join(
+            str(part.get("text") or "") for part in content if isinstance(part, dict)
+        )
+    answer = str(content or "").strip()
+    if not answer:
+        raise ProviderError(provider_id, f"{config['name']} n'a renvoyé aucun contenu textuel.", True)
+    return answer
+
+
 def generate_text(prompt: str, fallback: str, ctx: dict) -> str:
+    custom_engines = _sync_custom_providers()
     settings = get_settings()
     status = get_engine_status()
     attempted = []
@@ -605,8 +1216,11 @@ def generate_text(prompt: str, fallback: str, ctx: dict) -> str:
         "codex": _generate_codex,
         "antigravity": _generate_antigravity,
         "opencode": _generate_opencode,
+        "freellmapi": _generate_freellmapi,
         "ollama": _generate_ollama,
     }
+    for provider_id in custom_engines:
+        generators[provider_id] = lambda prompt, provider_id=provider_id: _generate_custom_engine(provider_id, prompt)
     # Late import avoids a cycle: quota_monitor uses engine_manager's binary discovery.
     import quota_monitor
     for provider in provider_order(settings, ctx):

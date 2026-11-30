@@ -6,6 +6,8 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import uuid
+import math
+import clipping_factory
 from datetime import datetime, timezone
 from pathlib import Path
 from agents import AGENTS, HANDLERS, LABELS, ROOT, WORKFLOW_STEPS, safe_text
@@ -68,6 +70,36 @@ def new_job(data: dict) -> str:
         raise ValueError("Brief requis (minimum 4 caractères)")
     if typ == "clipping" and not data.get("rights_confirmed"):
         raise ValueError("Confirmer les droits du fichier avant le clipping")
+    clip_segments = []
+    clip_ratio = "9:16"
+    clip_resolution = 540
+    clip_subtitles = "none"
+    clip_language = "fr"
+    analysis_id = ""
+    if typ == "clipping":
+        source_file = safe_text(data.get("source_file"), 170)
+        if not source_file or Path(source_file).name != source_file:
+            raise ValueError("Téléverse une source vidéo valide dans l'inbox.")
+        raw_segments = data.get("clip_segments")
+        if raw_segments is None:
+            raw_segments = [{"start": data.get("start", 0), "end": data.get("end", 10), "label": "Extrait manuel"}]
+        clip_segments = clipping_factory.validate_segments(raw_segments)
+        clip_ratio = str(data.get("clip_ratio") or "9:16")
+        if clip_ratio not in clipping_factory.RATIOS:
+            raise ValueError("Format de sortie Clipping invalide.")
+        try:
+            clip_resolution = int(data.get("clip_resolution", 540))
+        except (TypeError, ValueError):
+            raise ValueError("Résolution Clipping invalide.")
+        if clip_resolution not in clipping_factory.RESOLUTIONS:
+            raise ValueError("Résolution Clipping autorisée : 540, 720 ou 1080.")
+        clip_subtitles = str(data.get("clip_subtitles") or "none")
+        if clip_subtitles not in {"none", "sidecar"}:
+            raise ValueError("Mode de sous-titres Clipping invalide.")
+        clip_language = str(data.get("clip_language") or data.get("language") or "fr").lower()
+        if clip_language not in clipping_factory.LANGUAGES:
+            raise ValueError("Langue Clipping non prise en charge.")
+        analysis_id = safe_text(data.get("analysis_id"), 64)
     status_count = stats()
     if status_count["running"] + status_count["queued"] >= 10:
         raise ValueError("File de missions pleine : maximum 10 en attente/en exécution")
@@ -117,6 +149,9 @@ def new_job(data: dict) -> str:
     clean = {"workflow": typ, "brief": brief, "source_file": safe_text(data.get("source_file"), 170),
              "rights_confirmed": bool(data.get("rights_confirmed")),
              "start": data.get("start", 0), "end": data.get("end", 10),
+             "clip_segments": clip_segments, "clip_ratio": clip_ratio,
+             "clip_resolution": clip_resolution, "clip_subtitles": clip_subtitles,
+             "clip_language": clip_language, "analysis_id": analysis_id,
              "revision_of": revision_of, "correction_request": safe_text(data.get("correction_request"), 1000),
              "start_agent": start_agent, "stickman_enabled": stickman_enabled,
              "stickman_mode": stickman_mode, "stickman_style": stickman_style,
@@ -155,9 +190,64 @@ def run_job(job_id: str) -> None:
         start_agent = ctx.get("start_agent", "orchestrator")
         if start_agent != "orchestrator":
             steps = steps[steps.index(start_agent):]
+
+        # Discover installed local skills and assign only relevant guidance to each role.
+        # Skill files are never executed; their text is bounded and treated as untrusted guidance.
+        skill_assignments = {}
+        skill_registry_module = None
+        try:
+            import skill_registry as skill_registry_module
+            discovered_skills = skill_registry_module.get_status().get("skills", [])
+            for agent_id in steps:
+                skill_assignments[agent_id] = skill_registry_module.select_for_agent(
+                    agent_id, ctx.get("brief", ""), limit=3, skills=discovered_skills
+                )
+            from agent_orchestrator import select_specialists
+            import mcp_registry
+            specialist_rows = select_specialists(
+                ctx.get("brief", ""), skills=discovered_skills,
+                mcp_names=mcp_registry.get_status().get("names", []),
+            )
+            skill_manifest = {
+                "workflow": job["workflow"],
+                "automatic_selection": True,
+                "skills_are_executed": False,
+                "specialist_dispatch": False,
+                "specialists": [
+                    {"id": item["id"], "name": item["name"], "status": item["status"],
+                     "skills": [skill["name"] for skill in item.get("skills", [])],
+                     "mcp_declarations": item.get("mcp_declarations", [])}
+                    for item in specialist_rows
+                ],
+                "steps": [
+                    {"agent_id": agent_id, "skills": [
+                        {"name": item["name"], "description": item.get("description", ""),
+                         "matched_by": item.get("matched_by"), "score": item.get("score")}
+                        for item in skill_assignments.get(agent_id, [])
+                    ]}
+                    for agent_id in steps
+                ],
+            }
+            (folder / "agent_skill_plan.json").write_text(
+                json.dumps(skill_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            selected_count = sum(len(items) for items in skill_assignments.values())
+            ctx["notes"].append(
+                f"Skills locaux détectés et routés automatiquement : {selected_count} affectations sur {len(steps)} rôles."
+            )
+            if specialist_rows:
+                ctx["notes"].append("Spécialistes complémentaires proposés (non exécutés) : " + ", ".join(item["name"] for item in specialist_rows))
+        except Exception as skill_error:
+            ctx["notes"].append("Inventaire des skills indisponible ; workflow natif conservé (" + type(skill_error).__name__ + ").")
+
         for agent in steps:
             ctx["active_agent"] = agent
-            add_event(job_id, agent, "running", "Exécution")
+            ctx["active_skills"] = skill_assignments.get(agent, [])
+            ctx["active_skill_instructions"] = (
+                skill_registry_module.load_skill_instructions(ctx["active_skills"])
+                if skill_registry_module and ctx["active_skills"] else ""
+            )
+            add_event(job_id, agent, "running", "Exécution" + (f" · {len(ctx['active_skills'])} skill(s)" if ctx["active_skills"] else ""))
             artifact = HANDLERS[agent](ctx, folder)
             add_event(job_id, agent, "done", f"Livrable : {artifact}")
         (folder / "run_notes.json").write_text(json.dumps(ctx["notes"], ensure_ascii=False, indent=2), encoding="utf-8")
