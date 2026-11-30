@@ -130,6 +130,8 @@ class CustomEngineTests(unittest.TestCase):
         self.assertNotIn(saved["id"], smart_router.PROVIDERS)
         self.assertNotIn(env_name, env_text)
         self.assertNotIn(env_name, os.environ)
+        saved_settings = engine_manager.get_settings()
+        self.assertNotEqual(saved_settings["primary"], saved["id"])
 
 
 if __name__ == "__main__":

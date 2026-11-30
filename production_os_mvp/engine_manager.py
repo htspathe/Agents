@@ -180,7 +180,14 @@ def _write_local_env_secret(key_name: str, secret_value: str | None) -> None:
         current = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
         lines = current.splitlines()
         prefix = key_name + "="
-        kept = [line for line in lines if not line.strip().startswith(prefix)]
+        kept = []
+        for line in lines:
+            candidate = line.strip()
+            if candidate.lower().startswith("export "):
+                candidate = candidate[7:].strip()
+            if candidate.split("=", 1)[0].strip() == key_name and "=" in candidate:
+                continue
+            kept.append(line)
         if secret_value is not None:
             if (
                 not isinstance(secret_value, str)
@@ -257,12 +264,33 @@ def delete_custom_engine(provider_id: str) -> None:
         engines = get_custom_engines()
         if provider_id not in engines:
             raise ValueError("Ce moteur personnalisé n'existe pas.")
-        removed = engines.pop(provider_id)
+        removed = engines[provider_id]
+
+        # Remove this provider from persisted routing before unregistering it,
+        # while it is still a valid provider ID for settings validation.
+        settings = get_settings()
+        cleaned = dict(settings)
+        if cleaned.get("primary") == provider_id:
+            cleaned["primary"] = "codex"
+        cleaned["fallbacks"] = [item for item in cleaned.get("fallbacks", []) if item != provider_id]
+        cleaned["zone_priorities"] = {
+            key: [item for item in values if item != provider_id]
+            for key, values in cleaned.get("zone_priorities", {}).items()
+            if any(item != provider_id for item in values)
+        }
+        cleaned["task_priorities"] = {
+            key: [item for item in values if item != provider_id]
+            for key, values in cleaned.get("task_priorities", {}).items()
+            if any(item != provider_id for item in values)
+        }
+        save_settings(cleaned)
+
+        _write_local_env_secret(removed["api_key_env"], None)
+        engines.pop(provider_id)
         _atomic_write(
             custom_engines_path(),
             json.dumps({"engines": engines}, ensure_ascii=False, indent=2) + "\n",
         )
-        _write_local_env_secret(removed["api_key_env"], None)
     _sync_custom_providers()
     invalidate_status_cache()
 
