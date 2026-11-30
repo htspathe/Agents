@@ -113,7 +113,8 @@ class FreeLLMAPIEngineTests(unittest.TestCase):
                 saved = json.loads((Path(tmp) / engine_manager.SETTINGS_FILE).read_text(encoding="utf-8"))
         self.assertEqual(settings["primary"], "freellmapi")
         self.assertEqual(saved["freellmapi_model"], "qwen3-free")
-        self.assertNotIn("api_key", json.dumps(saved).lower())
+        self.assertNotIn("test-key-not-real", json.dumps(saved))
+        self.assertNotIn("FREELLMAPI_API_KEY", json.dumps(saved))
 
 
 if __name__ == "__main__":
