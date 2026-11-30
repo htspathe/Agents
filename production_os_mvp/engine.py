@@ -6,6 +6,8 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import uuid
+import math
+import clipping_factory
 from datetime import datetime, timezone
 from pathlib import Path
 from agents import AGENTS, HANDLERS, LABELS, ROOT, WORKFLOW_STEPS, safe_text
@@ -68,6 +70,36 @@ def new_job(data: dict) -> str:
         raise ValueError("Brief requis (minimum 4 caractères)")
     if typ == "clipping" and not data.get("rights_confirmed"):
         raise ValueError("Confirmer les droits du fichier avant le clipping")
+    clip_segments = []
+    clip_ratio = "9:16"
+    clip_resolution = 540
+    clip_subtitles = "none"
+    clip_language = "fr"
+    analysis_id = ""
+    if typ == "clipping":
+        source_file = safe_text(data.get("source_file"), 170)
+        if not source_file or Path(source_file).name != source_file:
+            raise ValueError("Téléverse une source vidéo valide dans l'inbox.")
+        raw_segments = data.get("clip_segments")
+        if raw_segments is None:
+            raw_segments = [{"start": data.get("start", 0), "end": data.get("end", 10), "label": "Extrait manuel"}]
+        clip_segments = clipping_factory.validate_segments(raw_segments)
+        clip_ratio = str(data.get("clip_ratio") or "9:16")
+        if clip_ratio not in clipping_factory.RATIOS:
+            raise ValueError("Format de sortie Clipping invalide.")
+        try:
+            clip_resolution = int(data.get("clip_resolution", 540))
+        except (TypeError, ValueError):
+            raise ValueError("Résolution Clipping invalide.")
+        if clip_resolution not in clipping_factory.RESOLUTIONS:
+            raise ValueError("Résolution Clipping autorisée : 540, 720 ou 1080.")
+        clip_subtitles = str(data.get("clip_subtitles") or "none")
+        if clip_subtitles not in {"none", "sidecar"}:
+            raise ValueError("Mode de sous-titres Clipping invalide.")
+        clip_language = str(data.get("clip_language") or data.get("language") or "fr").lower()
+        if clip_language not in clipping_factory.LANGUAGES:
+            raise ValueError("Langue Clipping non prise en charge.")
+        analysis_id = safe_text(data.get("analysis_id"), 64)
     status_count = stats()
     if status_count["running"] + status_count["queued"] >= 10:
         raise ValueError("File de missions pleine : maximum 10 en attente/en exécution")
@@ -117,6 +149,9 @@ def new_job(data: dict) -> str:
     clean = {"workflow": typ, "brief": brief, "source_file": safe_text(data.get("source_file"), 170),
              "rights_confirmed": bool(data.get("rights_confirmed")),
              "start": data.get("start", 0), "end": data.get("end", 10),
+             "clip_segments": clip_segments, "clip_ratio": clip_ratio,
+             "clip_resolution": clip_resolution, "clip_subtitles": clip_subtitles,
+             "clip_language": clip_language, "analysis_id": analysis_id,
              "revision_of": revision_of, "correction_request": safe_text(data.get("correction_request"), 1000),
              "start_agent": start_agent, "stickman_enabled": stickman_enabled,
              "stickman_mode": stickman_mode, "stickman_style": stickman_style,

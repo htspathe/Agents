@@ -466,3 +466,8 @@ The director generates the voice once, measures its real duration, calculates th
 Failed/interrupted remote jobs are not retried automatically. To recover, retry the failed scene explicitly in Video Factory, wait for the replacement MP4 to finish, attach its ID using Replace scene, and resume. A retry may duplicate work already accepted remotely. No provider fallback or publication is automatic. Use one app.py server instance. The final MP4 awaits visual and editorial review. No model license or current pricing is inferred from the provider name.
 
 Configuration of an offline LLM, current provider allowlists, voice and actual provider generation still need local verification. Kaggle/WanGP submission and a scheduled night runner remain future work.
+
+
+### Clipping Factory
+
+Un espace dédié transforme les vidéos téléversées en 1 à 10 clips, avec suggestions facultatives par transcription faster-whisper locale, formats 9:16 / 1:1 / 16:9, SRT séparés et contrôle FFprobe. Voir [CLIPPING-FACTORY.md](CLIPPING-FACTORY.md). La publication reste manuelle.

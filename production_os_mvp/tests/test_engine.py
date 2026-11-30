@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
 import engine
 import agents
+import clipping_factory
 import stickman_bridge
 import stickman_worker
 import engine_manager
@@ -27,7 +28,7 @@ class ProductionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix="production-os-test-")
-        cls.old = (engine.ROOT, engine.DB, agents.ROOT, app.ROOT, engine_manager.ROOT, piper_tts.ROOT, resource_manager.ROOT)
+        cls.old = (engine.ROOT, engine.DB, agents.ROOT, app.ROOT, engine_manager.ROOT, piper_tts.ROOT, resource_manager.ROOT, clipping_factory.ROOT)
         root = Path(cls.tmp.name)
         (root / "knowledge").mkdir()
         (root / "samples").mkdir()
@@ -37,7 +38,7 @@ class ProductionTests(unittest.TestCase):
         for file in (source / "knowledge").glob("*.md"):
             shutil.copy2(file, root / "knowledge" / file.name)
         shutil.copy2(source / "samples" / "clogz_catalog_demo.csv", root / "samples" / "clogz_catalog_demo.csv")
-        engine.ROOT, agents.ROOT, app.ROOT, engine_manager.ROOT, piper_tts.ROOT, resource_manager.ROOT = root, root, root, root, root, root
+        engine.ROOT, agents.ROOT, app.ROOT, engine_manager.ROOT, piper_tts.ROOT, resource_manager.ROOT, clipping_factory.ROOT = root, root, root, root, root, root, root
         engine.DB = root / "test.sqlite3"
         engine_manager.invalidate_status_cache()
         piper_tts.invalidate_status_cache()
@@ -46,7 +47,7 @@ class ProductionTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        engine.ROOT, engine.DB, agents.ROOT, app.ROOT, engine_manager.ROOT, piper_tts.ROOT, resource_manager.ROOT = cls.old
+        engine.ROOT, engine.DB, agents.ROOT, app.ROOT, engine_manager.ROOT, piper_tts.ROOT, resource_manager.ROOT, clipping_factory.ROOT = cls.old
         engine_manager.invalidate_status_cache()
         piper_tts.invalidate_status_cache()
         resource_manager.invalidate_status_cache()

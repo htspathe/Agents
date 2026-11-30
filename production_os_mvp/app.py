@@ -34,6 +34,7 @@ import skill_registry
 import media_factory
 import hybrid_video
 import scene_director
+import clipping_factory
 from agents import AGENTS, LABELS, ROOT, WORKFLOW_STEPS, stickman_status
 
 TOKEN = secrets.token_urlsafe(36)
@@ -110,6 +111,7 @@ class Handler(BaseHTTPRequestHandler):
                                },
                                "resources": resource_manager.get_status(),
                                "resource_settings": resource_manager.get_settings(),
+                               "clipping_factory": clipping_factory.get_status(),
                                "piper": piper_tts.get_status(),
                                "piper_settings": piper_tts.get_settings(),
                                "voice_studio": voice_studio.status(),
@@ -518,6 +520,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, {**decision, "message": message})
             except (ValueError, TypeError) as exc:
                 return self.respond(400, {"error": str(exc)[:250]})
+        if path == "/api/clipping/analyze":
+            if length > 12000:
+                return self.respond(413, {"error": "Requête d'analyse trop volumineuse"})
+            try:
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    raise ValueError("Objet JSON attendu")
+                result = clipping_factory.analyze_source(data)
+                return self.respond(200, result)
+            except (ValueError, TypeError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                return self.respond(400, {"error": str(exc)[:500]})
         if path == "/api/upload":
             original = Path(self.headers.get("X-Filename", "video.mp4")).name
             suffix = Path(original).suffix.lower()
