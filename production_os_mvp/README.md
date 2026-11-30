@@ -471,3 +471,19 @@ Configuration of an offline LLM, current provider allowlists, voice and actual p
 ### Clipping Factory
 
 Un espace dédié transforme les vidéos téléversées en 1 à 10 clips, avec suggestions facultatives par transcription faster-whisper locale, formats 9:16 / 1:1 / 16:9, SRT séparés et contrôle FFprobe. Voir [CLIPPING-FACTORY.md](CLIPPING-FACTORY.md). La publication reste manuelle.
+
+
+## FreeLLMAPI — moteur de texte intégré
+
+FreeLLMAPI est enregistré comme fournisseur de texte OpenAI-compatible dans le routeur de Production OS, en plus de Codex, Antigravity, OpenCode et Ollama. Le moteur interroge le service local `/v1/models`, permet de sélectionner un identifiant de modèle exact et utilise `/v1/chat/completions` pour les missions texte.
+
+Configuration dans `.env.local` (copier les noms depuis `.env.example`) :
+
+- `FREELLMAPI_URL=http://127.0.0.1:3001` : URL locale par défaut ; seuls localhost, 127.0.0.1 et ::1 sont acceptés.
+- `FREELLMAPI_API_KEY` : clé unifiée locale, jamais enregistrée dans les préférences JSON ni affichée dans le dashboard.
+- `FREELLMAPI_MODEL` : identifiant exact facultatif.
+- `FREELLMAPI_FREE_TEXT_MODELS` : liste séparée par des virgules des identifiants dont la gratuité a été confirmée dans le compte.
+
+En mode budget zéro, un modèle absent de l'allowlist explicite est bloqué, même si son nom contient « free ». L'option globale d'autorisation des appels payants peut lever ce blocage après action explicite. La découverte des modèles ne prouve pas leur prix. L'API locale ne fournit pas de pourcentage de quota fiable : le routeur ne fabrique aucune mesure et ne bascule que sur erreur ou indisponibilité.
+
+Le fournisseur est disponible dans le moteur principal, les quatre positions de secours et les priorités par zone/tâche. Le statut « prêt » exige un handshake HTTP réussi, un modèle présent dans `/v1/models` et une autorisation conforme à la politique de coût.

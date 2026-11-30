@@ -16,15 +16,16 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import smart_router
 
 ROOT = Path(__file__).resolve().parent
 SETTINGS_FILE = ".production_os_engines.json"
-PROVIDERS = ("codex", "antigravity", "opencode", "ollama")
+PROVIDERS = ("codex", "antigravity", "opencode", "freellmapi", "ollama")
 DEFAULT_SETTINGS = {
     "primary": "codex",
-    "fallbacks": ["antigravity", "opencode", "ollama"],
+    "fallbacks": ["antigravity", "opencode", "freellmapi", "ollama"],
     "selection_mode": "auto",
     "performance_learning": True,
     "zone_priorities": {},
@@ -33,6 +34,7 @@ DEFAULT_SETTINGS = {
     "opencode_model": "opencode/mimo-v2.6-flash-free",
     "auto_fallback": True,
     "ollama_model": "qwen2.5:3b",
+    "freellmapi_model": "",
     "allow_gemini_api_key": False,
     "switch_at_remaining_percent": 5,
 }
@@ -40,6 +42,35 @@ _STATUS_LOCK = threading.Lock()
 _STATUS_CACHE: dict | None = None
 _STATUS_CACHE_AT = 0.0
 STATUS_TTL_SECONDS = 15
+
+def _load_freellmapi_env() -> None:
+    """Load only named FreeLLMAPI settings; process env always wins."""
+    allowed = {
+        "FREELLMAPI_URL", "FREELLMAPI_API_KEY",
+        "FREELLMAPI_MODEL", "FREELLMAPI_FREE_TEXT_MODELS",
+    }
+    for path in (ROOT / ".env.local", ROOT / ".env"):
+        try:
+            if not path.is_file() or path.is_symlink() or path.stat().st_size > 64_000:
+                continue
+            for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.lower().startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+                if key in allowed and value:
+                    os.environ.setdefault(key, value)
+        except OSError:
+            continue
+
+
+_load_freellmapi_env()
 
 
 class ProviderError(RuntimeError):
@@ -63,6 +94,7 @@ def get_settings() -> dict:
         or os.environ.get("STICKMAN_CODEX_MODEL", "").strip()
         or DEFAULT_SETTINGS["ollama_model"]
     )
+    result["freellmapi_model"] = os.environ.get("FREELLMAPI_MODEL", "").strip()
     path = settings_path()
     try:
         stored = json.loads(path.read_text(encoding="utf-8"))
@@ -77,6 +109,8 @@ def get_settings() -> dict:
                 result["auto_fallback"] = stored["auto_fallback"]
             if isinstance(stored.get("ollama_model"), str) and stored["ollama_model"].strip():
                 result["ollama_model"] = stored["ollama_model"].strip()[:120]
+            if isinstance(stored.get("freellmapi_model"), str):
+                result["freellmapi_model"] = stored["freellmapi_model"].strip()[:180]
             if isinstance(stored.get("allow_gemini_api_key"), bool):
                 result["allow_gemini_api_key"] = stored["allow_gemini_api_key"]
             if stored.get("selection_mode") in {"auto", "manual"}:
@@ -127,6 +161,9 @@ def save_settings(data: dict) -> dict:
     model = data.get("ollama_model", DEFAULT_SETTINGS["ollama_model"]) or DEFAULT_SETTINGS["ollama_model"]
     if not isinstance(model, str) or len(model.strip()) > 120:
         raise ValueError("Nom de modèle Ollama invalide")
+    freellmapi_model = data.get("freellmapi_model", os.environ.get("FREELLMAPI_MODEL", ""))
+    if not isinstance(freellmapi_model, str) or len(freellmapi_model.strip()) > 180 or any(ord(ch) < 32 for ch in freellmapi_model):
+        raise ValueError("Nom de modèle FreeLLMAPI invalide")
     allow_gemini_api_key = data.get("allow_gemini_api_key", False)
     if not isinstance(allow_gemini_api_key, bool):
         raise ValueError("L'autorisation Gemini API doit être un booléen")
@@ -157,6 +194,7 @@ def save_settings(data: dict) -> dict:
         "fallbacks": fallbacks,
         "auto_fallback": auto_fallback,
         "ollama_model": model.strip(),
+        "freellmapi_model": freellmapi_model.strip(),
         "allow_gemini_api_key": allow_gemini_api_key,
         "switch_at_remaining_percent": threshold,
     }
@@ -361,6 +399,129 @@ def _ollama_info(model: str) -> dict:
     }
 
 
+def _freellmapi_base_url() -> str:
+    """Return the local FreeLLMAPI origin; remote endpoints are intentionally rejected."""
+    raw = os.environ.get("FREELLMAPI_URL", "http://127.0.0.1:3001").strip().rstrip("/")
+    parsed = urlsplit(raw)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.username or parsed.password
+        or parsed.path.rstrip("/") not in {"", "/v1"}
+        or parsed.query or parsed.fragment
+    ):
+        raise ValueError(
+            "FREELLMAPI_URL doit désigner le service HTTP local (127.0.0.1:3001 par défaut)."
+        )
+    return f"http://{parsed.netloc}"
+
+
+def _freellmapi_free_models() -> list[str]:
+    return list(dict.fromkeys(
+        value.strip()[:180]
+        for value in os.environ.get("FREELLMAPI_FREE_TEXT_MODELS", "").split(",")
+        if value.strip()
+    ))
+
+
+def _freellmapi_info(model: str = "", settings: dict | None = None) -> dict:
+    """Discover OpenAI-compatible text models without exposing the local API key."""
+    settings = settings or get_settings()
+    selected = str(model or settings.get("freellmapi_model") or "").strip()
+    free_models = _freellmapi_free_models()
+    api_key = os.environ.get("FREELLMAPI_API_KEY", "").strip()
+    models: list[str] = []
+    service_running = False
+    authenticated = False
+    note = ""
+
+    try:
+        base = _freellmapi_base_url()
+        headers = {"Accept": "application/json"}
+        if api_key:
+            headers["Authorization"] = "Bearer " + api_key
+        request = urllib.request.Request(base + "/v1/models", headers=headers, method="GET")
+        with urllib.request.urlopen(request, timeout=3.5) as response:
+            raw = response.read(1_000_001)
+        service_running = True
+        authenticated = True
+        if len(raw) > 1_000_000:
+            raise ValueError("Réponse /v1/models trop volumineuse.")
+        payload = json.loads(raw.decode("utf-8"))
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        if not isinstance(rows, list) and isinstance(payload, dict):
+            rows = payload.get("models", [])
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, str):
+                    model_id = row.strip()
+                elif isinstance(row, dict):
+                    model_id = str(row.get("id") or row.get("name") or "").strip()
+                else:
+                    model_id = ""
+                if model_id and len(model_id) <= 180 and model_id not in models:
+                    models.append(model_id)
+    except urllib.error.HTTPError as exc:
+        service_running = True
+        note = (
+            "FreeLLMAPI répond, mais la clé API est absente ou refusée."
+            if exc.code in {401, 403}
+            else "FreeLLMAPI répond, mais l'endpoint /v1/models est introuvable."
+            if exc.code == 404
+            else f"Erreur HTTP FreeLLMAPI : {exc.code}."
+        )
+    except (OSError, ValueError, TypeError, urllib.error.URLError) as exc:
+        note = (
+            str(exc)[:220] if isinstance(exc, ValueError)
+            else f"FreeLLMAPI injoignable ou réponse invalide ({type(exc).__name__})."
+        )
+
+    if not note and not models:
+        note = "FreeLLMAPI répond, mais aucun modèle n'est exposé par /v1/models."
+
+    if not selected:
+        if settings.get("allow_paid_calls", False):
+            selected = models[0] if models else ""
+        else:
+            selected = next((item for item in models if item in free_models), "")
+
+    model_allowed = bool(selected) and (
+        settings.get("allow_paid_calls", False) or selected in free_models
+    )
+    model_available = bool(selected) and selected in models
+    ready = bool(authenticated and model_available and model_allowed)
+
+    if not note and not ready:
+        if not selected:
+            note = (
+                "Aucun modèle texte gratuit autorisé. Renseigne FREELLMAPI_FREE_TEXT_MODELS "
+                "avec un identifiant exact confirmé gratuit dans ton compte."
+            )
+        elif not model_available:
+            note = f"Le modèle sélectionné ({selected}) n'est pas exposé par /v1/models."
+        else:
+            note = "Modèle bloqué par la politique budget zéro : il n'est pas dans l'allowlist gratuite."
+    if ready:
+        note = (
+            f"API locale prête · modèle {selected}. "
+            "Le quota distant n'est pas exposé par l'API de modèles."
+        )
+
+    return {
+        "installed": service_running,
+        "service_running": service_running,
+        "ready": ready,
+        "agent_ready": ready,
+        "model": selected or None,
+        "models": models,
+        "free_models": [item for item in free_models if item in models],
+        "has_api_key": bool(api_key),
+        "authentication": "accepted" if authenticated else "not_verified",
+        "note": note or "FreeLLMAPI non configuré.",
+        "quota_source": None,
+    }
+
+
 def get_engine_status(refresh: bool = False) -> dict:
     global _STATUS_CACHE, _STATUS_CACHE_AT
     with _STATUS_LOCK:
@@ -424,6 +585,7 @@ def get_engine_status(refresh: bool = False) -> dict:
                 "OpenCode détecté. Authentification validée seulement à la première mission."
             ),
         },
+        "freellmapi": _freellmapi_info(settings.get("freellmapi_model", ""), settings),
         "ollama": _ollama_info(settings.get("ollama_model", "")),
     }
     with _STATUS_LOCK:
@@ -597,7 +759,63 @@ def _generate_ollama(prompt: str, timeout: int = 180) -> str:
     return answer
 
 
-def generate_text(prompt: str, fallback: str, ctx: dict) -> str:
+def _generate_freellmapi(prompt: str, timeout: int = 150) -> str:
+    """Generate text through the local OpenAI-compatible FreeLLMAPI gateway."""
+    settings = get_settings()
+    status = _freellmapi_info(settings.get("freellmapi_model", ""), settings)
+    if not status.get("ready"):
+        raise ProviderError("freellmapi", str(status.get("note") or "FreeLLMAPI non prêt."), True)
+
+    try:
+        base = _freellmapi_base_url()
+    except ValueError as exc:
+        raise ProviderError("freellmapi", str(exc), False) from exc
+
+    api_key = os.environ.get("FREELLMAPI_API_KEY", "").strip()
+    model = str(status.get("model") or "")
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt[:9000]}],
+        "temperature": 0.45,
+        "stream": False,
+    }, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    request = urllib.request.Request(
+        base + "/v1/chat/completions", data=payload, headers=headers, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(2_000_001)
+        if len(raw) > 2_000_000:
+            raise ValueError("Réponse FreeLLMAPI trop volumineuse.")
+        data = json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        retryable = exc.code in {408, 409, 425, 429, 500, 502, 503, 504}
+        raise ProviderError(
+            "freellmapi", f"FreeLLMAPI HTTP {exc.code} sur chat/completions.", retryable
+        ) from exc
+    except (OSError, ValueError, TypeError, urllib.error.URLError) as exc:
+        raise ProviderError(
+            "freellmapi", f"FreeLLMAPI indisponible ({type(exc).__name__}).", True
+        ) from exc
+
+    choices = data.get("choices", []) if isinstance(data, dict) else []
+    message = choices[0].get("message", {}) if choices and isinstance(choices[0], dict) else {}
+    content = message.get("content", "") if isinstance(message, dict) else ""
+    if isinstance(content, list):
+        content = "\n".join(
+            str(part.get("text") or "")
+            for part in content if isinstance(part, dict)
+        )
+    answer = str(content or "").strip()
+    if not answer:
+        raise ProviderError("freellmapi", "FreeLLMAPI n'a renvoyé aucun contenu textuel.", True)
+    return answer
+
+
+def generate_text(prompt: str, fallback: str, ctx: dict) -> str
     settings = get_settings()
     status = get_engine_status()
     attempted = []
@@ -605,6 +823,7 @@ def generate_text(prompt: str, fallback: str, ctx: dict) -> str:
         "codex": _generate_codex,
         "antigravity": _generate_antigravity,
         "opencode": _generate_opencode,
+        "freellmapi": _generate_freellmapi,
         "ollama": _generate_ollama,
     }
     # Late import avoids a cycle: quota_monitor uses engine_manager's binary discovery.

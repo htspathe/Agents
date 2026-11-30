@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 METRICS_FILE = ROOT / ".production_os_engine_metrics.json"
-PROVIDERS = ("codex", "antigravity", "opencode", "ollama")
+PROVIDERS = ("codex", "antigravity", "opencode", "freellmapi", "ollama")
 ZONES = ("clogz", "kdp", "youtube", "clipping")
 AGENTS = (
     "orchestrator", "research", "content", "creative", "video",
@@ -22,31 +22,31 @@ AGENTS = (
     "analytics", "quality",
 )
 ZONE_PRIORITIES = {
-    "clogz": ["codex", "opencode", "antigravity", "ollama"],
-    "kdp": ["antigravity", "codex", "opencode", "ollama"],
-    "youtube": ["antigravity", "codex", "opencode", "ollama"],
-    "clipping": ["codex", "opencode", "antigravity", "ollama"],
+    "clogz": ["codex", "opencode", "antigravity", "freellmapi", "ollama"],
+    "kdp": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "youtube": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "clipping": ["codex", "opencode", "antigravity", "freellmapi", "ollama"],
 }
 TASK_PRIORITIES = {
-    "clogz:research": ["antigravity", "codex", "opencode", "ollama"],
-    "clogz:content": ["antigravity", "codex", "opencode", "ollama"],
-    "clogz:creative": ["antigravity", "codex", "opencode", "ollama"],
-    "clogz:shopify": ["codex", "opencode", "antigravity", "ollama"],
-    "clogz:support": ["antigravity", "codex", "opencode", "ollama"],
-    "kdp:research": ["antigravity", "codex", "opencode", "ollama"],
-    "kdp:content": ["antigravity", "codex", "opencode", "ollama"],
-    "kdp:kdp": ["antigravity", "codex", "opencode", "ollama"],
-    "kdp:creative": ["antigravity", "codex", "opencode", "ollama"],
-    "youtube:research": ["antigravity", "codex", "opencode", "ollama"],
-    "youtube:content": ["antigravity", "codex", "opencode", "ollama"],
-    "youtube:creative": ["antigravity", "codex", "opencode", "ollama"],
-    "youtube:video": ["codex", "opencode", "antigravity", "ollama"],
-    "clipping:clipping": ["codex", "opencode", "antigravity", "ollama"],
-    "clipping:creative": ["antigravity", "codex", "opencode", "ollama"],
+    "clogz:research": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "clogz:content": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "clogz:creative": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "clogz:shopify": ["codex", "opencode", "antigravity", "freellmapi", "ollama"],
+    "clogz:support": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "kdp:research": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "kdp:content": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "kdp:kdp": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "kdp:creative": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "youtube:research": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "youtube:content": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "youtube:creative": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
+    "youtube:video": ["codex", "opencode", "antigravity", "freellmapi", "ollama"],
+    "clipping:clipping": ["codex", "opencode", "antigravity", "freellmapi", "ollama"],
+    "clipping:creative": ["antigravity", "codex", "opencode", "freellmapi", "ollama"],
 }
 for _zone in ZONES:
     for _task in ("quality", "analytics", "publishing"):
-        TASK_PRIORITIES.setdefault(f"{_zone}:{_task}", ["codex", "opencode", "antigravity", "ollama"])
+        TASK_PRIORITIES.setdefault(f"{_zone}:{_task}", ["codex", "opencode", "antigravity", "freellmapi", "ollama"])
 
 _LOCK = threading.Lock()
 
@@ -102,7 +102,7 @@ def initial_order(settings: dict, workflow: str = "", task: str = "") -> list[st
         return clean_order(custom_zones[workflow])
     if key in TASK_PRIORITIES:
         return list(TASK_PRIORITIES[key])
-    return list(ZONE_PRIORITIES.get(workflow, ["codex", "antigravity", "opencode", "ollama"]))
+    return list(ZONE_PRIORITIES.get(workflow, ["codex", "antigravity", "opencode", "freellmapi", "ollama"]))
 
 
 def read_metrics() -> dict:

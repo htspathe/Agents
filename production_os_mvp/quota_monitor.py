@@ -250,6 +250,8 @@ def invalidate_cache() -> None:
 
 
 def get_quota(provider: str, refresh: bool = False) -> dict:
+    if provider == "freellmapi":
+        return _unknown("freellmapi", "Quota distant non exposé par FreeLLMAPI ; bascule sur erreurs HTTP uniquement.")
     if provider == "ollama":
         return _unknown("ollama", "Modèle local : pas de quota cloud en pourcentage.")
     if provider == "opencode":
