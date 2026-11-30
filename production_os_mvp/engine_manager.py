@@ -448,7 +448,7 @@ def _freellmapi_info(model: str = "", settings: dict | None = None) -> dict:
         if len(raw) > 1_000_000:
             raise ValueError("Réponse /v1/models trop volumineuse.")
         payload = json.loads(raw.decode("utf-8"))
-        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        rows = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(rows, list) and isinstance(payload, dict):
             rows = payload.get("models", [])
         if isinstance(rows, list):
@@ -815,7 +815,7 @@ def _generate_freellmapi(prompt: str, timeout: int = 150) -> str:
     return answer
 
 
-def generate_text(prompt: str, fallback: str, ctx: dict) -> str
+def generate_text(prompt: str, fallback: str, ctx: dict) -> str:
     settings = get_settings()
     status = get_engine_status()
     attempted = []
