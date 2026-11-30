@@ -73,7 +73,7 @@ class CustomEngineTests(unittest.TestCase):
         settings = engine_manager.save_settings({
             "primary": saved["id"],
             "fallbacks": ["codex", "freellmapi"],
-            "zone_priorities": {"clipping": ["codex", saved["id"], "freellmapi"]},
+            "zone_priorities": {"clipping": [saved["id"], "codex", "freellmapi"]},
             "task_priorities": {},
             "selection_mode": "auto",
             "performance_learning": False,
